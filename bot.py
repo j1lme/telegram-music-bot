@@ -106,8 +106,8 @@ async def make_mp3(video_id, folder):
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Напиши название песни или имя исполнителя. "
-        "Нажми на трек в результатах — пришлю MP3, если запись доступна."
+        "Вась, напиши название песни. "
+        "Нажми на трек в результатах и я скину тебе его."
     )
 
 
