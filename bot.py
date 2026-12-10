@@ -216,7 +216,7 @@ async def send_track(callback: CallbackQuery):
             audio=URLInputFile(download, filename="track.mp3", timeout=120),
             title=title[:64],
             performer=artist[:64] or None,
-            caption=f"Источник: {source}\nЛицензия: {license_url}",
+            caption="@j1lmemusik_bot",
         )
     except (TelegramAPIError, aiohttp.ClientError, asyncio.TimeoutError):
         await callback.message.answer(
