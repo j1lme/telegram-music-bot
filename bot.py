@@ -4,284 +4,221 @@ import logging
 import os
 import re
 import secrets
+import signal
+import tempfile
 from collections import OrderedDict
-from urllib.parse import quote, urlsplit
+from pathlib import Path
+from time import monotonic
 
-import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
-    URLInputFile,
 )
+from ytmusicapi import YTMusic
 
 dp = Dispatcher()
+log = logging.getLogger(__name__)
 
-ARCHIVE = "https://archive.org"
 BOT_TAG = "@j1lmemusik_bot"
-MAX_FILE_SIZE = 49_000_000
 MAX_RESULTS = 8
-MAX_CACHE = 1000
+MAX_MP3_BYTES = 49_000_000
+RESULT_TTL = 20 * 60
 
-results_cache = OrderedDict()
+results = OrderedDict()
+search_slots = asyncio.Semaphore(4)
+download_slots = asyncio.Semaphore(2)
+active_downloads = set()
 
 
-def first_text(value):
-    if isinstance(value, list):
-        return next(
-            (item.strip() for item in value if isinstance(item, str) and item.strip()),
-            "",
+def find_songs(query):
+    rows = YTMusic().search(query, filter="songs", limit=20)
+    songs = []
+    seen = set()
+
+    for row in rows:
+        video_id = row.get("videoId") or ""
+        title = (row.get("title") or "").strip()
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            continue
+        if not title or row.get("isAvailable") is False or video_id in seen:
+            continue
+
+        seen.add(video_id)
+        artists = ", ".join(
+            artist["name"]
+            for artist in (row.get("artists") or [])
+            if artist.get("name")
         )
-    return value.strip() if isinstance(value, str) else ""
+        songs.append((video_id, title, artists))
+
+        if len(songs) >= MAX_RESULTS:
+            break
+
+    return songs
 
 
-def words(text):
-    return re.findall(r"[^\W_]+", text.casefold())
+async def make_mp3(video_id, folder):
+    process = await asyncio.create_subprocess_exec(
+        "yt-dlp",
+        "--ignore-config",
+        "--no-playlist",
+        "--no-progress",
+        "--socket-timeout", "15",
+        "--retries", "1",
+        "--max-filesize", "60M",
+        "-f", "bestaudio",
+        "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "192K",
+        "-o", str(folder / "track.%(ext)s"),
+        "--",
+        f"https://www.youtube.com/watch?v={video_id}",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
 
-
-def allowed_license(value):
-    values = value if isinstance(value, list) else [value]
-    for item in values:
-        if not isinstance(item, str):
-            continue
-
+    try:
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
         try:
-            link = urlsplit(item.strip())
-        except ValueError:
-            continue
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await process.wait()
+        raise
 
-        if link.scheme not in {"http", "https"}:
-            continue
-        if link.netloc.lower() not in {
-            "creativecommons.org",
-            "www.creativecommons.org",
-        }:
-            continue
+    if process.returncode:
+        log.warning("yt-dlp: %s", stderr.decode(errors="replace")[-1200:])
+        return None
 
-        path = link.path.rstrip("/")
-        if re.fullmatch(
-            r"/(?:publicdomain/zero/1\.0|licenses/by(?:-sa)?/(?:1\.0|2\.0|2\.5|3\.0|4\.0))",
-            path,
-        ):
-            return f"https://creativecommons.org{path}/"
-
-    return None
-
-
-async def get_json(http, path, params=None):
-    async with http.get(ARCHIVE + path, params=params) as response:
-        response.raise_for_status()
-        return await response.json(content_type=None)
-
-
-async def get_tracks(http, item_id, terms, gate):
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", item_id) or item_id in {".", ".."}:
-        return []
-
-    async with gate:
-        data = await get_json(http, f"/metadata/{item_id}")
-
-    meta = data.get("metadata") or {}
-    license_url = allowed_license(meta.get("licenseurl"))
-    if not license_url:
-        return []
-    if str(meta.get("access-restricted-item", "")).lower() in {"true", "1"}:
-        return []
-
-    item_title = first_text(meta.get("title")) or item_id
-    creator = first_text(meta.get("creator"))
-    item_words = set(words(f"{item_title} {creator}"))
-    tracks = {}
-
-    for file in data.get("files") or []:
-        name = first_text(file.get("name"))
-        if not name.lower().endswith(".mp3") or file.get("source") == "metadata":
-            continue
-        if str(file.get("private", "")).lower() in {"true", "1"}:
-            continue
-
-        parts = name.split("/")
-        if any(part in {"", ".", ".."} for part in parts):
-            continue
-
-        try:
-            size = int(file.get("size", 0))
-        except (ValueError, TypeError):
-            continue
-        if not 0 < size <= MAX_FILE_SIZE:
-            continue
-
-        title = first_text(file.get("title")) or parts[-1][:-4]
-        artist = first_text(file.get("artist")) or creator
-        track_words = set(words(f"{title} {artist} {parts[-1][:-4]}"))
-
-        if not terms.issubset(track_words | item_words):
-            continue
-
-        score = len(terms & track_words)
-        original = file.get("source") == "original"
-        path = "/".join(quote(part, safe="") for part in parts)
-        track = (
-            title,
-            artist,
-            creator,
-            f"{ARCHIVE}/download/{item_id}/{path}",
-            f"{ARCHIVE}/details/{item_id}",
-            license_url,
-        )
-
-        key = (title.casefold(), artist.casefold())
-        previous = tracks.get(key)
-        if previous is None or (score, original) > previous[:2]:
-            tracks[key] = (score, original, track)
-
-    return sorted(
-        tracks.values(), key=lambda row: row[:2], reverse=True
-    )[:MAX_RESULTS]
-
-
-async def search_archive(http, terms, gate):
-    clauses = " AND ".join(
-        f'(title:"{term}" OR creator:"{term}" '
-        f'OR description:"{term}" OR subject:"{term}")'
-        for term in terms
-    )
-    data = await get_json(
-        http,
-        "/advancedsearch.php",
-        params={
-            "q": f"mediatype:audio AND licenseurl:[* TO *] AND ({clauses})",
-            "fl[]": "identifier",
-            "rows": 40,
-            "output": "json",
-        },
-    )
-
-    docs = data["response"]["docs"]
-    ids = list(dict.fromkeys(
-        doc["identifier"]
-        for doc in docs
-        if isinstance(doc.get("identifier"), str)
-    ))
-    batches = await asyncio.gather(
-        *(get_tracks(http, item_id, set(terms), gate) for item_id in ids),
-        return_exceptions=True,
-    )
-
-    rows = []
-    had_error = False
-    for batch in batches:
-        if isinstance(batch, list):
-            rows.extend(batch)
-        elif isinstance(batch, Exception):
-            had_error = True
-
-    if not rows and had_error:
-        raise ValueError("Не удалось прочитать часть записей архива.")
-
-    rows.sort(key=lambda row: row[:2], reverse=True)
-    return [track for _, _, track in rows]
+    mp3 = folder / "track.mp3"
+    return mp3 if mp3.is_file() else None
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Вась, напиши название песни. "
-        "Выбери трек из списка."
+        "Напиши название песни или имя исполнителя. "
+        "Нажми на трек в результатах — пришлю MP3, если запись доступна."
     )
 
 
 @dp.message(F.text, ~F.text.startswith("/"))
-async def search(
-    message: Message,
-    http: aiohttp.ClientSession,
-    archive_gate: asyncio.Semaphore,
-):
-    terms = words((message.text or "")[:160])[:10]
-    terms = [term for term in terms if term not in {"и", "and"}] or terms
-    terms = list(dict.fromkeys(terms))
+async def search(message: Message):
+    if not message.from_user:
+        return
 
-    if not terms:
-        await message.answer("Напиши название песни или имя исполнителя.")
+    query = (message.text or "").strip()[:160]
+    if not query:
+        return
+
+    if search_slots.locked():
+        await message.answer("Сейчас много запросов. Попробуй ещё раз чуть позже.")
         return
 
     try:
-        tracks = await search_archive(http, terms, archive_gate)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
-        await message.answer("Не удалось получить результаты из архива. Попробуй ещё раз.")
+        async with search_slots:
+            songs = await asyncio.to_thread(find_songs, query)
+    except Exception:
+        log.exception("Ошибка поиска в YouTube Music")
+        await message.answer("YouTube Music не ответил. Попробуй ещё раз.")
         return
 
-    buttons = []
-    seen = set()
-
-    for track in tracks:
-        title, artist = track[:2]
-        key = (title.casefold(), artist.casefold())
-        if key in seen:
-            continue
-        seen.add(key)
-
-        result_id = secrets.token_hex(8)
-        results_cache[result_id] = (message.chat.id, track)
-        while len(results_cache) > MAX_CACHE:
-            results_cache.popitem(last=False)
-
-        label = f"{artist} — {title}" if artist else title
-        buttons.append([
-            InlineKeyboardButton(text=label[:65], callback_data=f"mp3:{result_id}")
-        ])
-        if len(buttons) == MAX_RESULTS:
-            break
-
-    if not buttons:
+    if not songs:
         await message.answer(
-            "Доступный MP3 не нашёлся. Попробуй только название трека "
-            "или другое написание имени исполнителя."
+            "Песни не нашлись. Попробуй ввести исполнителя и название вместе."
         )
         return
 
+    buttons = []
+    for video_id, title, artists in songs:
+        key = secrets.token_hex(8)
+        results[key] = (
+            monotonic() + RESULT_TTL,
+            message.chat.id,
+            message.from_user.id,
+            video_id,
+            title,
+            artists,
+        )
+        while len(results) > 1000:
+            results.popitem(last=False)
+
+        label = f"{artists} — {title}" if artists else title
+        buttons.append([
+            InlineKeyboardButton(text=label[:70], callback_data=f"mp3:{key}")
+        ])
+
     await message.answer(
-        "Выбери трек — пришлю его файлом:",
+        "Выбери песню:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
 
 
-@dp.callback_query(F.data.regexp(r"^mp3:[0-9a-f]{16}$"))
-async def send_track(callback: CallbackQuery):
+@dp.callback_query(F.data.regexp(r"^mp3:[a-f0-9]{16}$"))
+async def send_mp3(callback: CallbackQuery):
     message = callback.message
     if not isinstance(message, Message) or not callback.data:
-        await callback.answer("Этот список недоступен.", show_alert=True)
+        await callback.answer("Список недоступен.", show_alert=True)
         return
 
-    result_id = callback.data.split(":", 1)[1]
-    cached = results_cache.get(result_id)
-    if not cached or cached[0] != message.chat.id:
-        await callback.answer("Список устарел. Поищи трек заново.", show_alert=True)
+    key = callback.data.split(":", 1)[1]
+    item = results.get(key)
+    if not item or item[0] < monotonic():
+        results.pop(key, None)
+        await callback.answer("Список устарел. Поищи заново.", show_alert=True)
         return
 
-    await callback.answer("Загружаю MP3…")
-    title, artist, creator, download, source, license_url = cached[1]
+    _, chat_id, user_id, video_id, title, artists = item
+    if chat_id != message.chat.id or user_id != callback.from_user.id:
+        await callback.answer("Запусти свой поиск, чтобы выбрать песню.", show_alert=True)
+        return
 
-    caption = BOT_TAG
-    if "/licenses/" in license_url:
-        credit = " / ".join(dict.fromkeys(name for name in (artist, creator) if name))
-        if credit:
-            caption += f"\nАвтор / исполнитель: {credit[:240]}"
-        caption += f"\nИсточник: {source}\nЛицензия: {license_url}"
+    if user_id in active_downloads:
+        await callback.answer("Твой предыдущий трек ещё готовится.", show_alert=True)
+        return
+    if download_slots.locked():
+        await callback.answer("Бот занят другими треками. Нажми ещё раз чуть позже.",
+                              show_alert=True)
+        return
 
+    active_downloads.add(user_id)
     try:
-        await message.answer_audio(
-            audio=URLInputFile(download, filename="track.mp3", timeout=120),
-            title=title[:64],
-            performer=artist[:64] or None,
-            caption=caption,
-        )
-    except (TelegramAPIError, aiohttp.ClientError, asyncio.TimeoutError):
-        await message.answer("Не удалось отправить MP3. Попробуй ещё раз или выбери другой трек.")
+        async with download_slots:
+            await callback.answer("Готовлю MP3…")
+            with tempfile.TemporaryDirectory() as temp:
+                mp3 = await make_mp3(video_id, Path(temp))
+                if not mp3:
+                    await message.answer(
+                        "Этот трек нашёлся, но получить аудио не удалось. "
+                        "Попробуй другую версию из списка."
+                    )
+                    return
+
+                if mp3.stat().st_size > MAX_MP3_BYTES:
+                    await message.answer("MP3 слишком большой для отправки ботом.")
+                    return
+
+                await message.answer_audio(
+                    audio=FSInputFile(mp3),
+                    title=title[:64],
+                    performer=artists[:64] or None,
+                    caption=BOT_TAG,
+                    request_timeout=120,
+                )
+    except (OSError, asyncio.TimeoutError, TelegramAPIError):
+        log.exception("Ошибка подготовки или отправки MP3")
+        await message.answer("Не удалось подготовить или отправить MP3.")
+    finally:
+        active_downloads.discard(user_id)
 
 
 async def main():
@@ -289,14 +226,8 @@ async def main():
     if not token:
         raise SystemExit("В Railway не задана переменная BOT_TOKEN.")
 
-    timeout = aiohttp.ClientTimeout(total=25)
-    async with aiohttp.ClientSession(timeout=timeout) as http:
-        async with Bot(token=token) as bot:
-            await dp.start_polling(
-                bot,
-                http=http,
-                archive_gate=asyncio.Semaphore(6),
-            )
+    async with Bot(token=token) as bot:
+        await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
