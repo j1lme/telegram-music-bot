@@ -22,6 +22,7 @@ from aiogram.types import (
 )
 from ytmusicapi import YTMusic
 
+
 dp = Dispatcher()
 log = logging.getLogger(__name__)
 
@@ -57,7 +58,6 @@ def find_songs(query):
             if artist.get("name")
         )
         songs.append((video_id, title, artists))
-
         if len(songs) >= MAX_RESULTS:
             break
 
@@ -92,7 +92,7 @@ async def make_mp3(video_id, folder):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        await process.wait()
+        await process.communicate()
         raise
 
     if process.returncode:
@@ -106,8 +106,8 @@ async def make_mp3(video_id, folder):
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Вась, напиши название песни. "
-        "Нажми на трек в результатах и я скину тебе его."
+        "Напиши название песни или имя исполнителя. "
+        "Выбери трек из списка — пришлю MP3, если аудио доступно."
     )
 
 
@@ -121,7 +121,7 @@ async def search(message: Message):
         return
 
     if search_slots.locked():
-        await message.answer("Сейчас много запросов. Попробуй ещё раз чуть позже.")
+        await message.answer("Сейчас много запросов. Попробуй чуть позже.")
         return
 
     try:
@@ -129,7 +129,7 @@ async def search(message: Message):
             songs = await asyncio.to_thread(find_songs, query)
     except Exception:
         log.exception("Ошибка поиска в YouTube Music")
-        await message.answer("YouTube Music не ответил. Попробуй ещё раз.")
+        await message.answer("Не удалось выполнить поиск. Попробуй ещё раз.")
         return
 
     if not songs:
@@ -164,7 +164,7 @@ async def search(message: Message):
 
 
 @dp.callback_query(F.data.regexp(r"^mp3:[a-f0-9]{16}$"))
-async def send_mp3(callback: CallbackQuery):
+async def send_mp3(callback: CallbackQuery, bot: Bot):
     message = callback.message
     if not isinstance(message, Message) or not callback.data:
         await callback.answer("Список недоступен.", show_alert=True)
@@ -179,15 +179,14 @@ async def send_mp3(callback: CallbackQuery):
 
     _, chat_id, user_id, video_id, title, artists = item
     if chat_id != message.chat.id or user_id != callback.from_user.id:
-        await callback.answer("Запусти свой поиск, чтобы выбрать песню.", show_alert=True)
+        await callback.answer("Сначала запусти свой поиск.", show_alert=True)
         return
 
-    if user_id in active_downloads:
-        await callback.answer("Твой предыдущий трек ещё готовится.", show_alert=True)
-        return
-    if download_slots.locked():
-        await callback.answer("Бот занят другими треками. Нажми ещё раз чуть позже.",
-                              show_alert=True)
+    if user_id in active_downloads or download_slots.locked():
+        await callback.answer(
+            "Бот уже готовит аудио. Попробуй чуть позже.",
+            show_alert=True,
+        )
         return
 
     active_downloads.add(user_id)
@@ -196,18 +195,19 @@ async def send_mp3(callback: CallbackQuery):
             await callback.answer("Готовлю MP3…")
             with tempfile.TemporaryDirectory() as temp:
                 mp3 = await make_mp3(video_id, Path(temp))
-                if not mp3:
+                if mp3 is None:
                     await message.answer(
-                        "Этот трек нашёлся, но получить аудио не удалось. "
-                        "Попробуй другую версию из списка."
+                        "Песня нашлась, но получить аудио не удалось. "
+                        "Попробуй другую запись из списка."
                     )
                     return
 
                 if mp3.stat().st_size > MAX_MP3_BYTES:
-                    await message.answer("MP3 слишком большой для отправки ботом.")
+                    await message.answer("MP3 слишком большой для отправки.")
                     return
 
-                await message.answer_audio(
+                await bot.send_audio(
+                    chat_id=message.chat.id,
                     audio=FSInputFile(mp3),
                     title=title[:64],
                     performer=artists[:64] or None,
