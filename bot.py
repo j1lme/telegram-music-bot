@@ -9,7 +9,11 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import CommandStart
 from aiogram.types import (
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    URLInputFile,
 )
 
 dp = Dispatcher()
@@ -65,28 +69,34 @@ async def send_track(message, track):
         )
     )
 
-    if can_share:
-        try:
-            await message.answer_audio(
-                audio=download,
-                title=track["name"],
-                performer=track["artist_name"],
-                caption=f"Источник: Jamendo\n{page}\nЛицензия: {license_url}",
-            )
-            return
-        except (TelegramBadRequest, TelegramNetworkError):
-            pass
+    if not can_share:
+        await message.answer(
+            "Этот трек нельзя отправить файлом. Попробуй выбрать другой."
+        )
+        return
 
-    if page:
-        await message.answer(f"{label(track)}\nСлушать на Jamendo:\n{page}")
-    else:
-        await message.answer("У этого трека нет доступной ссылки.")
+    try:
+        await message.answer_audio(
+            audio=URLInputFile(download, filename="track.mp3", timeout=60),
+            title=track["name"],
+            performer=track["artist_name"],
+            caption=f"Источник: Jamendo\n{page}\nЛицензия: {license_url}",
+        )
+    except (
+        TelegramBadRequest,
+        TelegramNetworkError,
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+    ):
+        await message.answer(
+            "Не удалось загрузить аудио. Попробуй ещё раз или выбери другой трек."
+        )
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Напиши название песни. Можно добавить исполнителя — поищу в Jamendo."
+        "Вась, напиши исполнителя и название песни."
     )
 
 
