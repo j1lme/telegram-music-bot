@@ -105,8 +105,8 @@ async def make_mp3(video_id, folder):
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Напиши название песни или имя исполнителя. "
-        "Выбери трек из списка — пришлю MP3, если аудио доступно."
+        "Вась, напиши название песни. "
+        "Выбери трек из списка."
     )
 
 
@@ -127,7 +127,7 @@ async def search(message: Message):
         async with search_slots:
             songs = await asyncio.to_thread(find_songs, query)
     except Exception:
-        log.exception("Ошибка поиска в YouTube Music")
+        log.exception("Ошибка поиска")
         await message.answer("Не удалось выполнить поиск. Попробуй ещё раз.")
         return
 
