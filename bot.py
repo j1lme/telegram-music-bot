@@ -4,6 +4,8 @@ import os
 import re
 import secrets
 import signal
+import subprocess
+import sys
 import tempfile
 from collections import OrderedDict
 from pathlib import Path
@@ -47,7 +49,7 @@ def find_songs(query):
 
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
             continue
-        if not title or row.get("isAvailable") is False or video_id in seen:
+        if not title or video_id in seen or row.get("isAvailable") is False:
             continue
 
         seen.add(video_id)
@@ -57,28 +59,48 @@ def find_songs(query):
             if artist.get("name")
         )
         songs.append((video_id, title, artists))
-        if len(songs) >= MAX_RESULTS:
+
+        if len(songs) == MAX_RESULTS:
             break
 
     return songs
 
 
+def download_and_convert(video_id, folder):
+    from pytubefix import YouTube
+
+    video = YouTube(f"https://www.youtube.com/watch?v={video_id}")
+    stream = video.streams.get_audio_only()
+
+    if stream is None:
+        raise RuntimeError("YouTube не вернул аудиодорожку")
+
+    source = stream.download(
+        output_path=str(folder),
+        filename=f"source.{stream.subtype}",
+        timeout=20,
+        max_retries=1,
+    )
+    if not source:
+        raise RuntimeError("Аудиодорожка не сохранилась")
+
+    subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", source, "-vn", "-c:a", "libmp3lame", "-b:a", "192k",
+            str(folder / "track.mp3"),
+        ],
+        check=True,
+    )
+
+
 async def make_mp3(video_id, folder):
     process = await asyncio.create_subprocess_exec(
-        "yt-dlp",
-        "--ignore-config",
-        "--no-playlist",
-        "--no-progress",
-        "--socket-timeout", "15",
-        "--retries", "1",
-        "--max-filesize", "60M",
-        "-f", "bestaudio",
-        "-x",
-        "--audio-format", "mp3",
-        "--audio-quality", "192K",
-        "-o", str(folder / "track.%(ext)s"),
-        "--",
-        f"https://www.youtube.com/watch?v={video_id}",
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--download",
+        video_id,
+        str(folder),
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
@@ -94,12 +116,12 @@ async def make_mp3(video_id, folder):
         await process.communicate()
         raise
 
-    if process.returncode:
-        log.warning("yt-dlp: %s", stderr.decode(errors="replace")[-1200:])
+    if process.returncode != 0:
+        log.warning("pytubefix/ffmpeg: %s", stderr.decode(errors="replace")[-2000:])
         return None
 
     mp3 = folder / "track.mp3"
-    return mp3 if mp3.is_file() else None
+    return mp3 if mp3.is_file() and mp3.stat().st_size > 0 else None
 
 
 @dp.message(CommandStart())
@@ -127,7 +149,7 @@ async def search(message: Message):
         async with search_slots:
             songs = await asyncio.to_thread(find_songs, query)
     except Exception:
-        log.exception("Ошибка поиска")
+        log.exception("Ошибка поиска в YouTube Music")
         await message.answer("Не удалось выполнить поиск. Попробуй ещё раз.")
         return
 
@@ -182,22 +204,20 @@ async def send_mp3(callback: CallbackQuery, bot: Bot):
         return
 
     if user_id in active_downloads or download_slots.locked():
-        await callback.answer(
-            "Бот уже готовит аудио. Попробуй чуть позже.",
-            show_alert=True,
-        )
+        await callback.answer("Бот уже готовит аудио. Попробуй чуть позже.",
+                              show_alert=True)
         return
 
     active_downloads.add(user_id)
     try:
         async with download_slots:
             await callback.answer("Готовлю MP3…")
+
             with tempfile.TemporaryDirectory() as temp:
                 mp3 = await make_mp3(video_id, Path(temp))
                 if mp3 is None:
                     await message.answer(
-                        "Песня нашлась, но получить аудио не удалось. "
-                        "Попробуй другую запись из списка."
+                        "Песня нашлась, но получить аудио не удалось."
                     )
                     return
 
@@ -206,14 +226,17 @@ async def send_mp3(callback: CallbackQuery, bot: Bot):
                     return
 
                 await bot.send_audio(
-                    chat_id=message.chat.id,
+                    chat_id=chat_id,
                     audio=FSInputFile(mp3),
                     title=title[:64],
                     performer=artists[:64] or None,
                     caption=BOT_TAG,
                     request_timeout=120,
                 )
-    except (OSError, asyncio.TimeoutError, TelegramAPIError):
+    except asyncio.TimeoutError:
+        log.warning("pytubefix/ffmpeg: превышено время ожидания")
+        await message.answer("Подготовка MP3 заняла слишком много времени.")
+    except (OSError, TelegramAPIError):
         log.exception("Ошибка подготовки или отправки MP3")
         await message.answer("Не удалось подготовить или отправить MP3.")
     finally:
@@ -231,4 +254,7 @@ async def main():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(main())
+    if len(sys.argv) == 4 and sys.argv[1] == "--download":
+        download_and_convert(sys.argv[2], Path(sys.argv[3]))
+    else:
+        asyncio.run(main())
