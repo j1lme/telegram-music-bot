@@ -7,6 +7,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import json
+from urllib.parse import urlsplit
 from collections import OrderedDict
 from pathlib import Path
 from time import monotonic
@@ -21,7 +23,6 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from ytmusicapi import YTMusic
 
 
 dp = Dispatcher()
