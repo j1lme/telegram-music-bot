@@ -6,7 +6,7 @@ RUN apt-get update \
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir "aiogram>=3.7,<4" ytmusicapi pytubefix
+RUN pip install --no-cache-dir "aiogram>=3.7,<4" yt-dlp
 
 COPY bot.py .
 CMD ["python", "-u", "bot.py"]
