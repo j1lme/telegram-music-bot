@@ -39,27 +39,65 @@ download_slots = asyncio.Semaphore(2)
 active_downloads = set()
 
 
+def is_soundcloud_track(url):
+    if not isinstance(url, str):
+        return False
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+
+    path = parts.path.strip("/").split("/")
+    return (
+        parts.scheme == "https"
+        and parts.netloc in {"soundcloud.com", "www.soundcloud.com"}
+        and len(path) == 2
+        and all(path)
+        and path[1] not in {"tracks", "sets", "likes", "reposts"}
+    )
+
+
 def find_songs(query):
-    rows = YTMusic().search(query, filter="songs", limit=20)
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "yt_dlp",
+            "--ignore-config",
+            "--no-flat-playlist",
+            "--ignore-errors",
+            "--skip-download",
+            "--dump-single-json",
+            "--socket-timeout", "8",
+            "--retries", "0",
+            "--extractor-retries", "0",
+            "--format", "download",
+            "--", f"scsearch{MAX_RESULTS * 2}:{query}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=45,
+    )
+
+    if not result.stdout.strip():
+        raise RuntimeError(result.stderr.strip()[-1000:] or "Нет ответа от SoundCloud")
+
+    entries = json.loads(result.stdout).get("entries") or []
     songs = []
     seen = set()
 
-    for row in rows:
-        video_id = row.get("videoId") or ""
+    for row in entries:
+        if not isinstance(row, dict) or row.get("format_id") != "download":
+            continue
+
+        url = row.get("webpage_url")
         title = (row.get("title") or "").strip()
-
-        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-            continue
-        if not title or video_id in seen or row.get("isAvailable") is False:
+        if not title or not is_soundcloud_track(url) or url in seen:
             continue
 
-        seen.add(video_id)
-        artists = ", ".join(
-            artist["name"]
-            for artist in (row.get("artists") or [])
-            if artist.get("name")
-        )
-        songs.append((video_id, title, artists))
+        seen.add(url)
+        artist = (row.get("artist") or row.get("uploader") or "").strip()
+        songs.append((url, title, artist))
 
         if len(songs) == MAX_RESULTS:
             break
@@ -67,33 +105,26 @@ def find_songs(query):
     return songs
 
 
-def download_and_convert(video_id, folder):
-    from pytubefix import YouTube
-
-    video = YouTube(f"https://www.youtube.com/watch?v={video_id}")
-    stream = video.streams.get_audio_only()
-
-    if stream is None:
-        raise RuntimeError("YouTube не вернул аудиодорожку")
-
-    source = stream.download(
-        output_path=str(folder),
-        filename=f"source.{stream.subtype}",
-        timeout=20,
-        max_retries=1,
-    )
-    if not source:
-        raise RuntimeError("Аудиодорожка не сохранилась")
+def download_and_convert(track_url, folder):
+    if not is_soundcloud_track(track_url):
+        raise ValueError("Некорректная ссылка на трек SoundCloud")
 
     subprocess.run(
         [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", source, "-vn", "-c:a", "libmp3lame", "-b:a", "192k",
-            str(folder / "track.mp3"),
+            sys.executable, "-m", "yt_dlp",
+            "--ignore-config",
+            "--no-playlist",
+            "--socket-timeout", "12",
+            "--retries", "1",
+            "--format", "download",
+            "--extract-audio",
+            "--audio-format", "mp3",
+            "--audio-quality", "192K",
+            "--output", str(folder / "track.%(ext)s"),
+            "--", track_url,
         ],
         check=True,
     )
-
 
 async def make_mp3(video_id, folder):
     process = await asyncio.create_subprocess_exec(
